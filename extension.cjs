@@ -2,13 +2,48 @@ const vscode = require('vscode');
 const { parse } = require('@babel/parser');
 const { registerEditing } = require('./editing.cjs');
 const path = require('node:path');
-const { moduleSpecifier, importEdit, importEditForProgram } = require('./imports.cjs');
+const { resolver } = require('./paths.cjs');
+const { importEdit, importContext, importPlan } = require('./imports.cjs');
+const { registerJsxTools } = require('./jsx-tools.cjs');
 
-function importPath(document, target) {
+function importResolver(document, index) {
   const folder = vscode.workspace.getWorkspaceFolder(document.uri);
   const root = folder?.uri.fsPath ?? path.dirname(document.uri.fsPath);
-  const aliases = vscode.workspace.getConfiguration('reactbench', document.uri).get('aliases', {});
-  return moduleSpecifier(document.uri.fsPath, target, root, aliases);
+  const settings = vscode.workspace.getConfiguration('reactbench', document.uri);
+  const aliases = settings.get('aliases', {});
+  const preferred = settings.get('preferredEntrypoints', []);
+  return resolver(document.uri.fsPath, root, aliases, index && (file => index.hasFile(file)),
+    Array.isArray(preferred) ? preferred : []);
+}
+
+function importCandidates(document, index, query, limit) {
+  const paths = importResolver(document, index);
+  const preferred = vscode.workspace.getConfiguration('reactbench', document.uri).get('preferredEntrypoints', []);
+  const candidates = index.search(query, Array.isArray(preferred) && preferred.length ? Infinity : limit)
+    .map(entry => ({ ...entry, specifier: paths.specifier(entry.path) }));
+  if (Array.isArray(preferred)) {
+    const rank = id => preferred.includes(id) ? preferred.indexOf(id) : preferred.length;
+    candidates.sort((a, b) => rank(a.specifier) - rank(b.specifier));
+  }
+  return candidates.slice(0, limit);
+}
+
+function componentProps(node, bindings = new Map()) {
+  const seen = new Set();
+  while (node?.type === 'Identifier' || node?.type === 'CallExpression') {
+    if (seen.has(node)) break;
+    seen.add(node);
+    node = node.type === 'Identifier' ? bindings.get(node.name) : node.arguments[0];
+  }
+  const param = node?.params?.[0];
+  const pattern = param?.type === 'AssignmentPattern' ? param.left : param;
+  return pattern?.type === 'ObjectPattern' ? pattern.properties
+    .filter(prop => prop.type === 'ObjectProperty' && !prop.computed)
+    .map(prop => prop.key.name ?? prop.key.value).filter(name => typeof name === 'string') : [];
+}
+
+function componentEntry(name, node, bindings, isDefault = false) {
+  return { name, local: node?.id?.name ?? node?.name ?? name, props: componentProps(node, bindings), isDefault };
 }
 
 function containsJsx(node) {
@@ -37,7 +72,7 @@ function componentFunction(node, wrappers, namespaces, bindings, seen = new Set(
 }
 
 function extract(source, file) {
-  if (!source.includes('export') || (!source.includes('function') && !source.includes('<'))) return [];
+  if (!source.includes('export')) return [];
   const { program } = parse(source, { sourceType: 'unambiguous', plugins: ['jsx'] });
   const wrappers = new Set();
   const namespaces = new Set();
@@ -62,15 +97,30 @@ function extract(source, file) {
       }
     }
   }
-  const names = program.body.flatMap(({ type, declaration }) => {
+  const names = program.body.flatMap(({ type, declaration, source, specifiers }) => {
+    if (type === 'ExportAllDeclaration' && source.value.startsWith('.')) return [{ star: true, from: source.value }];
     if (type !== 'ExportNamedDeclaration') return [];
-    if (declaration?.type === 'FunctionDeclaration' && /^[A-Z]/.test(declaration.id?.name ?? '')) {
-      return [declaration.id.name];
+    if (!declaration) {
+      return specifiers.flatMap(({ local, exported }) => {
+        const name = exported?.name;
+        if (!name) return [];
+        if (source) return local && source.value.startsWith('.')
+          ? [{ name, from: source.value, imported: local.name, isDefault: name === 'default' }]
+          : [{ name, other: true }];
+        if (/^[A-Z]/.test(name) && componentFunction(local, wrappers, namespaces, bindings)) {
+          return [componentEntry(name, local, bindings)];
+        }
+        return [{ name, other: true, local: local?.name }];
+      });
     }
-    if (declaration?.type !== 'VariableDeclaration') return [];
-    return declaration.declarations
-      .filter(({ id, init }) => /^[A-Z]/.test(id.name ?? '') && componentFunction(init, wrappers, namespaces, bindings))
-      .map(({ id }) => id.name);
+    if (declaration?.type === 'FunctionDeclaration' && /^[A-Z]/.test(declaration.id?.name ?? '')) {
+      return [componentEntry(declaration.id.name, declaration, bindings)];
+    }
+    if (declaration?.type !== 'VariableDeclaration') return declaration?.id?.name
+      ? [{ name: declaration.id.name, other: true }] : [];
+    return declaration.declarations.flatMap(({ id, init }) => id.type !== 'Identifier' ? []
+      : [/^[A-Z]/.test(id.name) && componentFunction(init, wrappers, namespaces, bindings)
+        ? componentEntry(id.name, id, bindings) : { name: id.name, other: true }]);
   });
   const defaultExport = program.body.find(({ type }) => type === 'ExportDefaultDeclaration')?.declaration;
   if (componentFunction(defaultExport, wrappers, namespaces, bindings)) {
@@ -80,7 +130,7 @@ function extract(source, file) {
     const name = /^[A-Z]/.test(declaredName ?? '') ? declaredName
       : filename.replace(/(^|[^A-Za-z0-9]+)([A-Za-z0-9])/g, (_, separator, char) => char.toUpperCase())
         .replace(/[^A-Za-z0-9]+$/, '');
-    if (/^[A-Z]/.test(name)) names.push({ name, isDefault: true });
+    if (/^[A-Z]/.test(name)) names.push(componentEntry(name, defaultExport, bindings, true));
   }
   return names;
 }
@@ -123,6 +173,9 @@ exports.activate = (context) => {
         }
       });
       for (const root of state.roots) await state.index.scan(root, { signal });
+      for (const document of vscode.workspace.textDocuments) {
+        if (eligible(document, state) && document.isDirty) await state.index.overlay(document.uri.fsPath, document.getText(), { signal });
+      }
       state.scanning = false;
     })();
     workspaceIndex = state;
@@ -137,14 +190,36 @@ exports.activate = (context) => {
   }
   const refresh = ({ fsPath }) => {
     const state = workspaceIndex;
-    if (!state?.isSourcePath || !state.roots.some((root) => state.isSourcePath(root, fsPath))) return;
+    if (!state) return;
     state.ready = state.ready.then(async () => {
+      if (!state.roots.some((root) => state.isSourcePath(root, fsPath))) return;
       await state.index.refresh(fsPath, { signal: state.controller.signal });
       for (const update of state.listeners) update();
     });
     watchFailure(state);
   };
   const watcher = vscode.workspace.createFileSystemWatcher('**/*.{js,jsx}');
+  const eligible = (document, state) => document.uri.scheme === 'file' &&
+    state.roots.some(root => state.isSourcePath(root, document.uri.fsPath));
+  const overlay = (document, closed = false) => {
+    if (!workspaceIndex || document.uri.scheme !== 'file' ||
+      !['javascript', 'javascriptreact'].includes(document.languageId)) return;
+    const state = workspaceIndex;
+    const source = closed ? undefined : document.getText();
+    state.ready = state.ready.then(async () => {
+      if (!eligible(document, state) || state.controller.signal.aborted) return;
+      await state.index.overlay(document.uri.fsPath, source, { signal: state.controller.signal });
+      for (const update of state.listeners) update();
+    });
+    watchFailure(state);
+  };
+  async function readyIndex() {
+    const state = getIndex();
+    try { await state.ready; }
+    catch (error) { if (error.name === 'AbortError') return; throw error; }
+    if (state === workspaceIndex) return state.index;
+  }
+  registerJsxTools(context, { readyIndex, importResolver, importCandidates, componentProps });
   const warmIndex = (document) => {
     if (document.uri.scheme === 'file'
       && (document.languageId === 'javascript' || document.languageId === 'javascriptreact')
@@ -159,6 +234,11 @@ exports.activate = (context) => {
     watcher.onDidDelete(refresh),
     vscode.workspace.onDidChangeWorkspaceFolders(invalidate),
     vscode.workspace.onDidOpenTextDocument(warmIndex),
+    vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+      if (contentChanges.length) overlay(document);
+    }),
+    vscode.workspace.onDidSaveTextDocument?.(document => overlay(document, true)) ?? { dispose() {} },
+    vscode.workspace.onDidCloseTextDocument(document => overlay(document, true)),
     { dispose: invalidate }
   );
   async function findComponent(targetEditor) {
@@ -169,17 +249,23 @@ exports.activate = (context) => {
     picker.placeholder = 'Component adının başını yaz';
     picker.busy = state.scanning;
     const update = () => {
-      picker.items = picker.value.trim() && state.index ? state.index.search(picker.value.trim()).map(({ name, path, isDefault }) => ({
+      const query = picker.value.trim();
+      const matches = !query || !state.index ? [] : targetEditor
+        ? importCandidates(targetEditor.document, state.index, query, 50) : state.index.search(query);
+      picker.items = matches.map(({ name, path, definition = path, isDefault, specifier }) => ({
         label: name,
-        description: vscode.workspace.asRelativePath(path),
-        path,
+        description: specifier ?? vscode.workspace.asRelativePath(path),
+        path, definition,
         isDefault
-      })) : [];
+      }));
     };
     const timer = state.scanning ? setInterval(update, 150) : undefined;
     picker.onDidChangeValue(update);
     state.listeners.add(update);
+    const closePicker = () => picker.hide();
+    state.controller.signal.addEventListener('abort', closePicker);
     picker.onDidHide(() => {
+      state.controller.signal.removeEventListener('abort', closePicker);
       state.listeners.delete(update);
       clearInterval(timer);
       controller.abort();
@@ -189,14 +275,26 @@ exports.activate = (context) => {
       const item = picker.selectedItems[0];
       if (!item) return;
       picker.hide();
-      if (!targetEditor) {
-        await vscode.window.showTextDocument(vscode.Uri.file(item.path));
+      try {
+        await state.ready;
+      } catch (error) {
+        if (error.name !== 'AbortError') vscode.window.showErrorMessage(`ReactBench: ${error.message}`);
         return;
       }
-      if (targetEditor.document.isClosed || item.path === targetEditor.document.uri.fsPath) return;
+      if (workspaceIndex !== state) return;
+      const current = state.index.exportAt(item.path, item.isDefault ? 'default' : item.label);
+      if (current?.name !== item.label || (current.definition ?? current.path) !== item.definition) return;
+      if (!targetEditor) {
+        await vscode.window.showTextDocument(vscode.Uri.file(item.definition));
+        return;
+      }
+      if (targetEditor.document.isClosed || item.path === targetEditor.document.uri.fsPath ||
+        item.definition === targetEditor.document.uri.fsPath) return;
       let change;
       try {
-        change = importEdit(targetEditor.document.getText(), item.label, importPath(targetEditor.document, item.path), item.isDefault);
+        const paths = importResolver(targetEditor.document, state.index);
+        change = importEdit(targetEditor.document.getText(), item.label, paths.specifier(item.path),
+          item.isDefault, item.path, paths.resolveModule);
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         return vscode.window.showWarningMessage('Import eklemek için önce sözdizimi hatasını düzelt.');
@@ -210,7 +308,7 @@ exports.activate = (context) => {
       await state.ready;
       if (!controller.signal.aborted) update();
     } catch (error) {
-      if (!controller.signal.aborted) vscode.window.showErrorMessage(`ReactBench: ${error.message}`);
+      if (!controller.signal.aborted && error.name !== 'AbortError') vscode.window.showErrorMessage(`ReactBench: ${error.message}`);
     } finally {
       clearInterval(timer);
       if (!controller.signal.aborted) picker.busy = false;
@@ -236,37 +334,51 @@ exports.activate = (context) => {
           if (state !== workspaceIndex || token.isCancellationRequested || document.version !== version) return [];
           const end = document.offsetAt(position);
           const start = end - prefix.length;
-          const matches = state.index.search(prefix, 15);
-          if (!matches.length) return [];
+          const matches = importCandidates(document, state.index, prefix, 15);
           const source = document.getText();
-          const options = { sourceType: 'module', plugins: ['jsx'] };
-          let program;
+          const options = { sourceType: 'module', plugins: ['jsx'], tokens: true };
+          let ast;
           try {
-            ({ program } = parse(source, options));
+            ast = parse(source, options);
           } catch (error) {
             if (!(error instanceof SyntaxError)) throw error;
             // A partially typed tag needs a temporary closing delimiter for Babel.
             try {
-              ({ program } = parse(source.slice(0, end) + ' />' + source.slice(end), options));
+              ast = parse(source.slice(0, end) + ' />' + source.slice(end), options);
             } catch (fallbackError) {
               if (fallbackError instanceof SyntaxError) return [];
               throw fallbackError;
             }
           }
-          const element = jsxElementAt(program, start, end);
+          const element = jsxElementAt(ast.program, start, end);
           if (!element) return [];
           const closingName = element.closingElement?.name;
-          return matches.flatMap(({ name, path: target, isDefault }) => {
-            if (target === document.uri.fsPath) return [];
-            const edit = importEditForProgram(program, name, importPath(document, target), isDefault);
-            if (!edit || edit.offset >= start) return [];
-            const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Class);
+          const paths = importResolver(document, state.index);
+          const context = importContext(ast, start);
+          for (const node of context.imports) {
+            for (const binding of node.specifiers) {
+              if (!binding.local.name.startsWith(prefix)) continue;
+              const file = paths.resolveModule(node.source.value);
+              if (!file) continue;
+              const exported = binding.type === 'ImportDefaultSpecifier' ? 'default' : binding.imported?.name;
+              const entry = state.index.exportAt(file, exported);
+              if (entry && !matches.some(item => item.path === file && item.name === entry.name)) matches.push(entry);
+            }
+          }
+          return matches.flatMap(({ name, path: target, definition, isDefault }, rank) => {
+            if (target === document.uri.fsPath || definition === document.uri.fsPath) return [];
+            const plan = importPlan(context, name, paths.specifier(target), isDefault, target, paths.resolveModule);
+            if (!plan || plan.edit?.offset >= start) return [];
+            const { local, edit } = plan;
+            const item = new vscode.CompletionItem(local, vscode.CompletionItemKind.Class);
+            item.sortText = String(rank).padStart(3, '0');
+            item.filterText = local.startsWith(prefix) ? local : name;
             item.range = new vscode.Range(document.positionAt(start), document.positionAt(element.openingElement.name.end));
             item.detail = vscode.workspace.asRelativePath(target);
-            item.additionalTextEdits = [vscode.TextEdit.insert(document.positionAt(edit.offset), edit.text)];
+            item.additionalTextEdits = edit ? [vscode.TextEdit.insert(document.positionAt(edit.offset), edit.text)] : [];
             if (closingName) {
               const range = new vscode.Range(document.positionAt(closingName.start), document.positionAt(closingName.end));
-              item.additionalTextEdits.push(vscode.TextEdit.replace(range, name));
+              item.additionalTextEdits.push(vscode.TextEdit.replace(range, local));
             }
             return [item];
           });

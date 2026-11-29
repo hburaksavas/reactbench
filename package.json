@@ -2,11 +2,11 @@
   "name": "reactbench-index-prototype",
   "displayName": "ReactBench",
   "publisher": "reactbench-local",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "repository": "github:hburaksavas/reactbench",
   "engines": { "vscode": "^1.85.0" },
   "main": "./extension.cjs",
-  "files": ["extension.cjs", "editing.cjs", "imports.cjs", "disk-index.mjs", "react.code-snippets", "node_modules/**"],
+  "files": ["extension.cjs", "editing.cjs", "jsx-tools.cjs", "imports.cjs", "paths.cjs", "disk-index.mjs", "react.code-snippets", "node_modules/**"],
   "scripts": {
     "test": "node --test test/reactbench.test.cjs",
     "test:vscode": "node test/run-vscode.cjs",
@@ -17,6 +17,10 @@
     "configuration": {
       "title": "ReactBench",
       "properties": {
+        "reactbench.preferredEntrypoints": {
+          "type": "array", "items": { "type": "string" }, "default": [], "scope": "resource",
+          "description": "Preferred module specifiers for component import and JSX completion, in priority order."
+        },
         "reactbench.aliases": {
           "type": "object",
           "default": {},
@@ -27,6 +31,8 @@
       }
     },
     "commands": [
+      { "command": "reactbench.findUsages", "title": "ReactBench: Bileşenin Kullanımlarını Bul" },
+      { "command": "reactbench.extractComponent", "title": "ReactBench: Seçili JSX’i Bileşene Çıkar" },
       { "command": "reactbench.findComponent", "title": "ReactBench: Component Ara" },
       { "command": "reactbench.insertComponentImport", "title": "ReactBench: Component Import Ekle" },
       { "command": "reactbench.projectStatus", "title": "ReactBench: Proje Ayarlarını Göster" }
@@ -39,6 +45,8 @@
   "private": true,
   "dependencies": {
     "@babel/parser": "7.29.14",
+    "@babel/traverse": "7.29.16",
+    "get-tsconfig": "4.14.3",
     "prettier": "3.6.2"
   }
 }
