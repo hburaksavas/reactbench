@@ -1,0 +1,4 @@
+/node_modules/
+/.reactbench-test-profile/
+/*.vsix
+/*.zip

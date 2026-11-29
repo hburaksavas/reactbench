@@ -1,0 +1,10 @@
+{
+  "React function component": {
+    "prefix": "rbc",
+    "body": ["export function ${1:Component}() {", "  return <div>$0</div>;", "}"]
+  },
+  "React custom hook": {
+    "prefix": "rbhook",
+    "body": ["export function use${1:Feature}() {", "  $0", "}"]
+  }
+}

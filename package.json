@@ -1,0 +1,42 @@
+{
+  "name": "reactbench-index-prototype",
+  "displayName": "ReactBench",
+  "publisher": "reactbench-local",
+  "version": "0.1.5",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.cjs",
+  "files": ["extension.cjs", "editing.cjs", "imports.cjs", "disk-index.mjs", "react.code-snippets", "node_modules/**"],
+  "scripts": {
+    "test": "node --test test/reactbench.test.cjs",
+    "test:vscode": "node test/run-vscode.cjs"
+  },
+  "activationEvents": ["onLanguage:javascript", "onLanguage:javascriptreact"],
+  "contributes": {
+    "configuration": {
+      "title": "ReactBench",
+      "properties": {
+        "reactbench.aliases": {
+          "type": "object",
+          "default": {},
+          "scope": "resource",
+          "additionalProperties": { "type": "string" },
+          "description": "Import aliases and their workspace-relative source directories."
+        }
+      }
+    },
+    "commands": [
+      { "command": "reactbench.findComponent", "title": "ReactBench: Component Ara" },
+      { "command": "reactbench.insertComponentImport", "title": "ReactBench: Component Import Ekle" },
+      { "command": "reactbench.projectStatus", "title": "ReactBench: Proje Ayarlarını Göster" }
+    ],
+    "snippets": [
+      { "language": "javascript", "path": "./react.code-snippets" },
+      { "language": "javascriptreact", "path": "./react.code-snippets" }
+    ]
+  },
+  "private": true,
+  "dependencies": {
+    "@babel/parser": "7.29.14",
+    "prettier": "3.6.2"
+  }
+}
