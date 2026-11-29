@@ -24,6 +24,7 @@ test('component completion returns a JSX tag and an alias import edit', async (t
   const root = await mkdtemp(path.join(tmpdir(), 'reactbench-completion-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(path.join(root, 'CreditForm.js'), 'export function CreditForm(){ return <div/>; }');
+  await writeFile(path.join(root, 'credit-dialog.jsx'), 'export default () => <dialog />;');
   await writeFile(path.join(root, 'CreditViews.jsx'), [
     'import React, { memo as wrap } from "react";',
     'export const CreditHeading = () => <h1>Credit</h1>;',
@@ -37,7 +38,18 @@ test('component completion returns a JSX tag and an alias import edit', async (t
   const uri = { scheme: 'file', fsPath: root };
   const commands = new Map();
   let completion;
-  let hide;
+  let picker;
+  let openedFile;
+  let editorImport;
+  const editor = {
+    document: {
+      uri: { scheme: 'file', fsPath: path.join(root, 'Consumer.jsx') },
+      languageId: 'javascriptreact',
+      getText: () => '"use client";\nexport const page = <CreditDialog />;',
+      positionAt: (offset) => offset
+    },
+    async edit(apply) { apply({ insert: (offset, text) => { editorImport = { offset, text }; } }); }
+  };
   const original = Module._load;
   const api = {
     workspace: {
@@ -53,14 +65,27 @@ test('component completion returns a JSX tag and an alias import edit', async (t
       registerCompletionItemProvider(_, provider) { completion = provider; return disposable; }
     },
     commands: { registerCommand(id, handler) { commands.set(id, handler); return disposable; } },
-    window: { createQuickPick: () => ({
-      value: '', show() {}, dispose() {}, onDidChangeValue: subscribe,
-      onDidHide(fn) { hide = fn; }, onDidAccept: subscribe
-    }) },
+    window: {
+      activeTextEditor: editor,
+      async showTextDocument(uri) { openedFile = uri.fsPath; },
+      createQuickPick() {
+        picker = {
+          value: 'CreditDialog', show() {}, dispose() {}, onDidChangeValue: subscribe,
+          hide() { this.onHide(); },
+          onDidHide(fn) { this.onHide = fn; },
+          onDidAccept(fn) { this.accept = fn; }
+        };
+        return picker;
+      }
+    },
+    Uri: { file: (fsPath) => ({ fsPath }) },
     CompletionItem: class { constructor(label) { this.label = label; } },
     CompletionItemKind: { Class: 1 },
     Range: class {},
-    TextEdit: { insert: (position, newText) => ({ position, newText }) }
+    TextEdit: {
+      insert: (position, newText) => ({ position, newText }),
+      replace: (range, newText) => ({ range, newText })
+    }
   };
   try {
     Module._load = function(id, ...args) { return id === 'vscode' ? api : original.call(this, id, ...args); };
@@ -69,7 +94,16 @@ test('component completion returns a JSX tag and an alias import edit', async (t
     Module._load = original;
   }
   await commands.get('reactbench.findComponent')();
-  hide();
+  picker.selectedItems = picker.items;
+  await picker.accept();
+  assert.equal(openedFile, path.join(root, 'credit-dialog.jsx'));
+  await commands.get('reactbench.insertComponentImport')();
+  picker.selectedItems = picker.items;
+  await picker.accept();
+  assert.deepEqual(editorImport, {
+    offset: '"use client";'.length,
+    text: '\nimport CreditDialog from "@ui/credit-dialog.jsx";'
+  });
   let source = 'export const page = <Credit';
   const document = {
     uri: { scheme: 'file', fsPath: path.join(root, 'Page.js') },
@@ -79,14 +113,21 @@ test('component completion returns a JSX tag and an alias import edit', async (t
     positionAt: (offset) => offset
   };
   const items = await completion.provideCompletionItems(document, { line: 0, character: source.length }, {});
-  assert.deepEqual(items.map((item) => item.label).sort(), ['CreditForm', 'CreditHeading', 'CreditInput', 'CreditPanel']);
+  assert.deepEqual(items.map((item) => item.label).sort(), [
+    'CreditDialog', 'CreditForm', 'CreditHeading', 'CreditInput', 'CreditPanel'
+  ]);
+  assert.equal(items.find((item) => item.label === 'CreditDialog').additionalTextEdits[0].newText,
+    'import CreditDialog from "@ui/credit-dialog.jsx";\n');
   assert.match(items.find((item) => item.label === 'CreditForm').additionalTextEdits[0].newText, /from "@ui\/CreditForm\.js"/);
   assert.match(items.find((item) => item.label === 'CreditPanel').additionalTextEdits[0].newText, /from "@ui\/CreditViews\.jsx"/);
   const position = { line: 0, character: source.length };
-  source += ' />;';
+  source += ' disabled />;';
   const closed = await completion.provideCompletionItems(document, position, {});
   assert.deepEqual(closed.map((item) => item.label).sort(), items.map((item) => item.label).sort());
   assert.match(closed.find((item) => item.label === 'CreditPanel').additionalTextEdits[0].newText, /from "@ui\/CreditViews\.jsx"/);
+  source = 'export const page = <Credit disabled>Content</Credit>;';
+  const paired = await completion.provideCompletionItems(document, position, {});
+  assert.equal(paired.find((item) => item.label === 'CreditDialog').additionalTextEdits[1].newText, 'CreditDialog');
 });
 
 test('disk index finds named JSX exports and removes renamed entries', async (t) => {

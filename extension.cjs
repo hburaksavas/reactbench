@@ -2,7 +2,7 @@ const vscode = require('vscode');
 const { parse } = require('@babel/parser');
 const { registerEditing } = require('./editing.cjs');
 const path = require('node:path');
-const { moduleSpecifier, importEdit } = require('./imports.cjs');
+const { moduleSpecifier, importEdit, importEditForProgram } = require('./imports.cjs');
 
 function importPath(document, target) {
   const folder = vscode.workspace.getWorkspaceFolder(document.uri);
@@ -19,24 +19,39 @@ function containsJsx(node) {
     : containsJsx(value));
 }
 
-function componentFunction(node, wrappers, namespaces) {
-  if (node?.type === 'ArrowFunctionExpression' || node?.type === 'FunctionExpression') {
+function componentFunction(node, wrappers, namespaces, bindings, seen = new Set()) {
+  if (['ArrowFunctionExpression', 'FunctionExpression', 'FunctionDeclaration', 'ClassDeclaration', 'ClassExpression']
+    .includes(node?.type)) {
     return containsJsx(node.body);
+  }
+  if (node?.type === 'Identifier' && !seen.has(node.name)) {
+    seen.add(node.name);
+    return componentFunction(bindings.get(node.name), wrappers, namespaces, bindings, seen);
   }
   if (node?.type !== 'CallExpression') return false;
   const { callee, arguments: [component] } = node;
   const isWrapper = (callee.type === 'Identifier' && wrappers.has(callee.name))
     || (callee.type === 'MemberExpression' && !callee.computed
       && namespaces.has(callee.object.name) && ['memo', 'forwardRef'].includes(callee.property.name));
-  return isWrapper && componentFunction(component, wrappers, namespaces);
+  return isWrapper && componentFunction(component, wrappers, namespaces, bindings, seen);
 }
 
-function extract(source) {
-  const hasFunction = source.includes('function') || (source.includes('=>') && source.includes('<'));
-  if (!source.includes('export') || !hasFunction) return [];
+function extract(source, file) {
+  if (!source.includes('export') || (!source.includes('function') && !source.includes('<'))) return [];
   const { program } = parse(source, { sourceType: 'unambiguous', plugins: ['jsx'] });
   const wrappers = new Set();
   const namespaces = new Set();
+  const bindings = new Map();
+  for (const statement of program.body) {
+    const declaration = statement.declaration ?? statement;
+    if (declaration.type === 'FunctionDeclaration' || declaration.type === 'ClassDeclaration') {
+      if (declaration.id) bindings.set(declaration.id.name, declaration);
+    } else if (declaration.type === 'VariableDeclaration') {
+      for (const { id, init } of declaration.declarations) {
+        if (id.type === 'Identifier') bindings.set(id.name, init);
+      }
+    }
+  }
   for (const { type, source, specifiers } of program.body) {
     if (type !== 'ImportDeclaration' || source.value !== 'react') continue;
     for (const specifier of specifiers) {
@@ -47,16 +62,41 @@ function extract(source) {
       }
     }
   }
-  return program.body.flatMap(({ type, declaration }) => {
+  const names = program.body.flatMap(({ type, declaration }) => {
     if (type !== 'ExportNamedDeclaration') return [];
     if (declaration?.type === 'FunctionDeclaration' && /^[A-Z]/.test(declaration.id?.name ?? '')) {
       return [declaration.id.name];
     }
     if (declaration?.type !== 'VariableDeclaration') return [];
     return declaration.declarations
-      .filter(({ id, init }) => /^[A-Z]/.test(id.name ?? '') && componentFunction(init, wrappers, namespaces))
+      .filter(({ id, init }) => /^[A-Z]/.test(id.name ?? '') && componentFunction(init, wrappers, namespaces, bindings))
       .map(({ id }) => id.name);
   });
+  const defaultExport = program.body.find(({ type }) => type === 'ExportDefaultDeclaration')?.declaration;
+  if (componentFunction(defaultExport, wrappers, namespaces, bindings)) {
+    const declaredName = defaultExport.id?.name ?? defaultExport.name;
+    const basename = path.basename(file, path.extname(file));
+    const filename = basename.toLowerCase() === 'index' ? path.basename(path.dirname(file)) : basename;
+    const name = /^[A-Z]/.test(declaredName ?? '') ? declaredName
+      : filename.replace(/(^|[^A-Za-z0-9]+)([A-Za-z0-9])/g, (_, separator, char) => char.toUpperCase())
+        .replace(/[^A-Za-z0-9]+$/, '');
+    if (/^[A-Z]/.test(name)) names.push({ name, isDefault: true });
+  }
+  return names;
+}
+
+function jsxElementAt(node, start, end) {
+  if (!node?.type || node.start > start || node.end < end) return undefined;
+  if (node.type === 'JSXElement') {
+    const { name } = node.openingElement;
+    if (name.type === 'JSXIdentifier' && name.start === start && name.end >= end) return node;
+  }
+  for (const value of Object.values(node)) {
+    for (const child of Array.isArray(value) ? value : [value]) {
+      const element = jsxElementAt(child, start, end);
+      if (element) return element;
+    }
+  }
 }
 
 exports.activate = (context) => {
@@ -75,8 +115,8 @@ exports.activate = (context) => {
     state.ready = (async () => {
       const { DiskIndex, isSourcePath } = await import('./disk-index.mjs');
       state.isSourcePath = isSourcePath;
-      state.index = new DiskIndex((source) => {
-        try { return extract(source); }
+      state.index = new DiskIndex((source, file) => {
+        try { return extract(source, file); }
         catch (error) {
           if (error instanceof SyntaxError) return [];
           throw error;
@@ -129,10 +169,11 @@ exports.activate = (context) => {
     picker.placeholder = 'Component adının başını yaz';
     picker.busy = state.scanning;
     const update = () => {
-      picker.items = picker.value.trim() && state.index ? state.index.search(picker.value.trim()).map(({ name, path }) => ({
+      picker.items = picker.value.trim() && state.index ? state.index.search(picker.value.trim()).map(({ name, path, isDefault }) => ({
         label: name,
         description: vscode.workspace.asRelativePath(path),
-        path
+        path,
+        isDefault
       })) : [];
     };
     const timer = state.scanning ? setInterval(update, 150) : undefined;
@@ -155,7 +196,7 @@ exports.activate = (context) => {
       if (targetEditor.document.isClosed || item.path === targetEditor.document.uri.fsPath) return;
       let change;
       try {
-        change = importEdit(targetEditor.document.getText(), item.label, importPath(targetEditor.document, item.path));
+        change = importEdit(targetEditor.document.getText(), item.label, importPath(targetEditor.document, item.path), item.isDefault);
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         return vscode.window.showWarningMessage('Import eklemek için önce sözdizimi hatasını düzelt.');
@@ -195,24 +236,38 @@ exports.activate = (context) => {
           if (state !== workspaceIndex || token.isCancellationRequested || document.version !== version) return [];
           const end = document.offsetAt(position);
           const start = end - prefix.length;
+          const matches = state.index.search(prefix, 15);
+          if (!matches.length) return [];
           const source = document.getText();
-          const suffix = source.slice(end);
-          // Supply a temporary closing delimiter only when the editor has not already added one.
-          const parseable = /^\s*\/>/.test(suffix) ? source : source.slice(0, end) + ' />' + suffix;
-          return state.index.search(prefix, 15).flatMap(({ name, path: target }) => {
-            if (target === document.uri.fsPath) return [];
-            let edit;
+          const options = { sourceType: 'module', plugins: ['jsx'] };
+          let program;
+          try {
+            ({ program } = parse(source, options));
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            // A partially typed tag needs a temporary closing delimiter for Babel.
             try {
-              edit = importEdit(parseable, name, importPath(document, target));
-            } catch (error) {
-              if (error instanceof SyntaxError) return [];
-              throw error;
+              ({ program } = parse(source.slice(0, end) + ' />' + source.slice(end), options));
+            } catch (fallbackError) {
+              if (fallbackError instanceof SyntaxError) return [];
+              throw fallbackError;
             }
+          }
+          const element = jsxElementAt(program, start, end);
+          if (!element) return [];
+          const closingName = element.closingElement?.name;
+          return matches.flatMap(({ name, path: target, isDefault }) => {
+            if (target === document.uri.fsPath) return [];
+            const edit = importEditForProgram(program, name, importPath(document, target), isDefault);
             if (!edit || edit.offset >= start) return [];
             const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Class);
-            item.range = new vscode.Range(document.positionAt(start), position);
+            item.range = new vscode.Range(document.positionAt(start), document.positionAt(element.openingElement.name.end));
             item.detail = vscode.workspace.asRelativePath(target);
             item.additionalTextEdits = [vscode.TextEdit.insert(document.positionAt(edit.offset), edit.text)];
+            if (closingName) {
+              const range = new vscode.Range(document.positionAt(closingName.start), document.positionAt(closingName.end));
+              item.additionalTextEdits.push(vscode.TextEdit.replace(range, name));
+            }
             return [item];
           });
         }

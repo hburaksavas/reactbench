@@ -2,13 +2,15 @@
   "name": "reactbench-index-prototype",
   "displayName": "ReactBench",
   "publisher": "reactbench-local",
-  "version": "0.1.6",
+  "version": "0.1.7",
+  "repository": "github:hburaksavas/reactbench",
   "engines": { "vscode": "^1.85.0" },
   "main": "./extension.cjs",
   "files": ["extension.cjs", "editing.cjs", "imports.cjs", "disk-index.mjs", "react.code-snippets", "node_modules/**"],
   "scripts": {
     "test": "node --test test/reactbench.test.cjs",
-    "test:vscode": "node test/run-vscode.cjs"
+    "test:vscode": "node test/run-vscode.cjs",
+    "package": "npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --skip-license"
   },
   "activationEvents": ["onLanguage:javascript", "onLanguage:javascriptreact"],
   "contributes": {

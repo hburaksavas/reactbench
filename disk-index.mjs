@@ -69,17 +69,20 @@ export class DiskIndex {
     }
     this.#files.delete(path);
     if (names.length === 0) return;
-    const unique = new Set(names);
+    const unique = new Set();
     this.#files.set(path, unique);
-    for (const name of unique) {
+    for (const entry of names) {
+      const name = typeof entry === 'string' ? entry : entry.name;
+      if (unique.has(name)) continue;
+      unique.add(name);
       let paths = this.#names.get(name);
-      if (!paths) this.#names.set(name, paths = new Set());
-      paths.add(path);
+      if (!paths) this.#names.set(name, paths = new Map());
+      paths.set(path, typeof entry !== 'string' && entry.isDefault);
     }
   }
 
   find(name) {
-    return Array.from(this.#names.get(name) ?? []);
+    return Array.from(this.#names.get(name)?.keys() ?? []);
   }
 
   search(query, limit = 50) {
@@ -87,8 +90,8 @@ export class DiskIndex {
     const matches = [];
     for (const [name, paths] of this.#names) {
       if (!name.toLowerCase().startsWith(prefix)) continue;
-      for (const path of paths) {
-        matches.push({ name, path });
+      for (const [path, isDefault] of paths) {
+        matches.push(isDefault ? { name, path, isDefault } : { name, path });
         if (matches.length === limit) return matches;
       }
     }

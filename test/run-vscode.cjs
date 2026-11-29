@@ -13,7 +13,7 @@ try {
   mkdirSync(join(workspace, 'src'), { recursive: true });
   mkdirSync(join(workspace, '.vscode'));
   writeFileSync(join(workspace, 'src', 'CreditForm.js'), 'export function CreditForm(){return <div/>}');
-  writeFileSync(join(workspace, 'Page.jsx'), 'export const page = <Credit />;');
+  writeFileSync(join(workspace, 'Page.jsx'), 'export const page = <Credit disabled>Content</Credit>;');
   writeFileSync(join(workspace, '.prettierrc.json'), JSON.stringify({ semi: false }));
   writeFileSync(join(workspace, '.vscode', 'settings.json'), JSON.stringify({
     'reactbench.aliases': { '@ui': 'src' }
@@ -22,7 +22,7 @@ try {
     '--new-window', '--skip-welcome', '--skip-release-notes',
     '--user-data-dir=' + join(root, 'profile'),
     '--extensions-dir=' + join(root, 'extensions'),
-    '--extensionDevelopmentPath=' + resolve(__dirname, '..'),
+    '--extensionDevelopmentPath=' + (env.REACTBENCH_EXTENSION_PATH || resolve(__dirname, '..')),
     '--extensionTestsPath=' + join(__dirname, 'vscode-suite.cjs'),
     workspace
   ], { stdio: 'inherit', env, timeout: 60_000 });

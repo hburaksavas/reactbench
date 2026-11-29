@@ -19,14 +19,20 @@ function moduleSpecifier(from, to, root, aliases = {}) {
   return normalized.startsWith('../') ? normalized : './' + normalized;
 }
 
-function importEdit(source, name, specifier) {
+function importEdit(source, name, specifier, isDefault = false) {
   if (!specifier) return undefined;
   const { program } = parse(source, { sourceType: 'module', plugins: ['jsx'] });
+  return importEditForProgram(program, name, specifier, isDefault);
+}
+
+function importEditForProgram(program, name, specifier, isDefault) {
+  if (!specifier) return undefined;
   const imports = program.body.filter((node) => node.type === 'ImportDeclaration');
   if (imports.some((node) => node.specifiers.some((item) => item.local.name === name))) return undefined;
   const offset = imports.at(-1)?.end ?? program.directives.at(-1)?.end ?? program.interpreter?.end ?? 0;
-  const statement = `import { ${name} } from ${JSON.stringify(specifier)};`;
+  const binding = isDefault ? name : `{ ${name} }`;
+  const statement = `import ${binding} from ${JSON.stringify(specifier)};`;
   return { offset, text: offset ? '\n' + statement : statement + '\n' };
 }
 
-module.exports = { moduleSpecifier, importEdit };
+module.exports = { moduleSpecifier, importEdit, importEditForProgram };

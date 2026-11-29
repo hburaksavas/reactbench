@@ -49,7 +49,7 @@ exports.run = async () => {
 
   const renamed = vscode.Uri.joinPath(root, 'src', 'CreditPanel.js');
   renameSync(uri.fsPath, renamed.fsPath);
-  writeFileSync(renamed.fsPath, 'export function CreditPanel() { return <div />; }');
+  writeFileSync(renamed.fsPath, 'function CreditPanel() { return <div />; }\nexport default CreditPanel;');
   const deadline = Date.now() + 5000;
   let items;
   while (Date.now() < deadline) {
@@ -63,8 +63,8 @@ exports.run = async () => {
       ]);
       assert.ok(await vscode.workspace.applyEdit(completionEdit));
       assert.equal(pageDocument.getText().replace(/\r\n/g, '\n'),
-        'import { CreditPanel } from "@ui/CreditPanel.js";\nexport const page = <CreditPanel />;');
-      writeFileSync(process.env.REACTBENCH_TEST_RESULT, 'Activation, JSX formatting, alias completion and rename refresh passed.');
+        'import CreditPanel from "@ui/CreditPanel.js";\nexport const page = <CreditPanel disabled>Content</CreditPanel>;');
+      writeFileSync(process.env.REACTBENCH_TEST_RESULT, 'Activation, formatting, named and default imports, JSX props and rename refresh passed.');
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
